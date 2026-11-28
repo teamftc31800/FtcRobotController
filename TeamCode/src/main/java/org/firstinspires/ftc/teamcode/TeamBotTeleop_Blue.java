@@ -7,8 +7,18 @@ import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.PIDFCoefficients;
+import com.qualcomm.hardware.limelightvision.LLResult;
+import com.qualcomm.hardware.limelightvision.LLResultTypes;
+import com.qualcomm.hardware.limelightvision.LLStatus;
+import com.qualcomm.hardware.limelightvision.Limelight3A;
+import org.firstinspires.ftc.robotcore.external.navigation.Pose3D;
 
 import com.qualcomm.robotcore.hardware.Servo;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
+import android.content.Context;
+import android.content.SharedPreferences;
+import com.qualcomm.hardware.lynx.LynxModule;
+import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
 import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
 import org.firstinspires.ftc.robotcore.external.hardware.camera.controls.ExposureControl;
 import org.firstinspires.ftc.robotcore.external.hardware.camera.controls.GainControl;
@@ -39,8 +49,7 @@ public class TeamBotTeleop_Blue extends OpMode {
     // -----------------------------
     // WEBCAM APRILTAG AUTO-ORIENTATION
     // -----------------------------
-    private AprilTagProcessor aprilTag;
-    private VisionPortal visionPortal;
+    private Limelight3A limelight;
 
     // Auto-orientation is active only while X button is HELD down (not toggled)
 
@@ -74,8 +83,18 @@ public class TeamBotTeleop_Blue extends OpMode {
     private CRServo feederServoLeft  = null;
     private CRServo feederServoRight = null;
 
-    private boolean hasFlywheel = false;
-    private boolean hasFlywheel2 = false;
+    private boolean hasFlywheel = false;      // flywheel  = "launcher_right"
+    private boolean hasFlywheel2 = false;     // flywheel2 = "launcher_left"
+    private boolean hasAnyFlywheel = false;   // true if EITHER launcher is plugged in
+
+    // -----------------------------
+    // LAUNCHER SPIN DIRECTIONS
+    // Left and right must always be OPPOSITE of each other.
+    // If a wheel spins the wrong way on the robot, swap BOTH lines
+    // (FORWARD <-> REVERSE) so they stay opposite.
+    // -----------------------------
+    private static final DcMotor.Direction LAUNCHER_LEFT_DIRECTION  = DcMotor.Direction.FORWARD;
+    private static final DcMotor.Direction LAUNCHER_RIGHT_DIRECTION = DcMotor.Direction.REVERSE;
     private boolean hasFeederMotor = false;
     private boolean hasFeederServoLeft = false;
     private boolean hasFeederServoRight = false;
@@ -105,6 +124,117 @@ public class TeamBotTeleop_Blue extends OpMode {
     // Throttle flywheel getVelocity() reads — blocking USB call, run every 5th loop only
     private int loopCount = 0;
     private double cachedFlywheelRPM = 0.0;
+    private double cachedFlywheel2RPM = 0.0;
+
+    // -----------------------------
+    // BATTERY (estimated % from voltage — FTC batteries don't report real %)
+    // -----------------------------
+    private VoltageSensor batterySensor = null;
+    private double batteryVolts = 0.0;          // smoothed reading
+    private static final double BATTERY_FULL_V  = 13.8;  // ~100% (fresh off the charger)
+    private static final double BATTERY_EMPTY_V = 12.0;  // ~0%   (swap well before this)
+    private static final double BATTERY_LOW_V   = 12.5;  // show "SWAP" warning below this
+
+    // -----------------------------
+    // POWER USAGE — current draw per motor + battery used since PLAY
+    // -----------------------------
+    private static final boolean SHOW_POWER_USAGE = false;      // true = show per-motor amps / mAh on telemetry
+    private static final double BATTERY_CAPACITY_MAH = 3000.0;  // FTC 12V NiMH pack
+    // Channels: 0-3 drive (FL FR BL BR), 4 intake, 5 FW left, 6 FW right, 7 feeder motor
+    private static final int CH_FL = 0, CH_FR = 1, CH_BL = 2, CH_BR = 3,
+                             CH_INTAKE = 4, CH_FW_L = 5, CH_FW_R = 6, CH_FEEDER = 7,
+                             NUM_MOTOR_CH = 8;
+    private final DcMotorEx[] powerMotors = new DcMotorEx[NUM_MOTOR_CH];  // null = not plugged in
+    private final double[] motorAmps  = new double[NUM_MOTOR_CH];         // latest reading
+    private final double[] motorMah   = new double[NUM_MOTOR_CH];         // used since PLAY
+    private final long[]   motorLastNs = new long[NUM_MOTOR_CH];
+    private List<LynxModule> hubs = null;
+    private double hubAmps = 0.0;        // total drawn through all hubs (motors + servos + Limelight + hub)
+    private double hubMah  = 0.0;
+    private long   hubLastNs = 0;
+    private int    powerReadIdx = 0;     // round-robin: read ONE channel per loop to keep the loop fast
+
+    // -----------------------------
+    // LOOP-TIME OPTIMIZATIONS (behavior unchanged)
+    // -----------------------------
+    // Only send velocity commands when the value changes (each send is a hub message).
+    // Still re-send every RESEND_EVERY_LOOPS loops as a safety net in case a hub resets.
+    private static final int RESEND_EVERY_LOOPS = 50;
+    private double lastSentFlywheelTPS = Double.NaN;
+    private double lastSentFeederTPS   = Double.NaN;
+    private int    loopsSinceFlywheelSend = 0;
+    private int    loopsSinceFeederSend   = 0;
+    // Limelight getStatus() asks the camera over the network; only needed for the FPS display
+    private static final long LL_STATUS_PERIOD_MS = 1000;
+    private long   lastLlStatusMs = 0;
+    private double cachedLlFps = 0.0;
+    // Limelight diagnostics (why can't it see tags?)
+    private int    cachedLlPipeIndex = -1;     // pipeline the camera is ACTUALLY running
+    private String cachedLlPipeType  = "?";    // e.g. "pipe_fiducial" = AprilTag
+    private long   llFrameAgeMs = -1;          // how old the latest camera result is
+    private boolean llHaveResult = false;      // got any result object at all this loop
+    private int    llResultPipeIndex = -1;     // pipeline that produced the latest result
+
+    // -----------------------------
+    // EXPOSURE AUTO-SCAN (Limelight pipelines with different exposures)
+    // Set these up in the Limelight web page: each one = AprilTag pipeline,
+    // family 36h11, same settings, ONLY the exposure differs (dark -> bright).
+    // First entry is tried first, so put your usual best exposure there.
+    // -----------------------------
+    private static final int[]  EXPOSURE_PIPELINES = { 0, 1, 2, 3 };
+    private static final long   PIPE_SETTLE_MS      = 400;   // wait after a switch before judging
+    private static final long   LOST_BEFORE_SCAN_MS = 1000;  // tags gone this long -> start scanning
+    private int     exposurePipeIdx = 0;       // index into EXPOSURE_PIPELINES
+    private boolean exposureLocked = false;    // true once tags were found on this pipeline
+    private int     exposureFullPasses = 0;    // times we tried every pipeline without success
+    private long    lastPipeSwitchMs = 0;
+    private long    lastBlueTagSeenMs = 0;
+    // SAVED EXPOSURE — survives stopping the code AND rebooting the robot
+    // (stored on the Control Hub, same way CameraSettings saves the webcam exposure)
+    private static final String LL_PREFS = "LimelightSettings";
+    private static final String KEY_EXPOSURE_PIPE = "exposurePipeline";
+    private int     savedExposurePipe = -1;    // pipeline number on disk (-1 = nothing saved yet)
+
+    // -----------------------------
+    // SIDE ANGLE AROUND THE HIVE
+    // From where the camera sits relative to the tags (Limelight "camera pose in
+    // target space"), work out which direction around the HIVE we're looking from.
+    // gamepad1 BACK = "I'm straight on right now" -> sets 0°, saved on the Control Hub.
+    // -----------------------------
+    private static final String KEY_SIDE_ZERO = "hiveSideZeroDeg";
+    private boolean sideAngleValid = false;    // got a side angle this loop
+    private double  sideAngleRawDeg = 0.0;     // raw angle around the tag (before zeroing)
+    // One zero per CELL — the two CELLs' tags face opposite ways, so each needs its own
+    private final double[] sideZeroDeg = { Double.NaN, Double.NaN };  // [0]=audience CELL, [1]=far CELL
+    private boolean lastGp1Back = false;
+    // Loop timing display
+    private long   lastLoopNs = 0;
+    private double loopMsAvg = 0.0;      // smoothed loop time
+    private double loopMsMax = 0.0;      // worst loop in the last second
+    private double loopMsMaxShown = 0.0;
+    private long   loopMaxResetMs = 0;
+
+    // Limelight diagnostics (for telemetry)
+    private boolean llResultValid = false;   // Limelight returned a valid frame this loop
+    private int     llTagCount = 0;          // total AprilTags in view (any ID)
+    private String  llTagIds = "";           // IDs of every tag in view, e.g. "38 40 3"
+    private int     webcamTagId = -1;        // ID of the blue CELL tag we locked onto
+
+    // -----------------------------
+    // BLUE HIVE — 4-tag clusters (one per CELL)
+    // Manual 9.9: IDs 38-41 = blue CELL on the AUDIENCE side.
+    // The other blue CELL's IDs are cut off in our copy of the manual —
+    // 42-45 is assumed. CHECK on a real field (telemetry shows the IDs seen).
+    // -----------------------------
+    private static final int AUDIENCE_CELL_FIRST_ID = 38, AUDIENCE_CELL_LAST_ID = 41;
+    private static final int FAR_CELL_FIRST_ID      = 42, FAR_CELL_LAST_ID      = 45;
+    private static final double CELL_SWITCH_MARGIN_DEG = 3.0;  // other CELL must be this much higher to switch
+    private static final String[] CELL_NAMES = { "AUDIENCE", "FAR" };
+
+    private int    upCell = -1;            // 0 = audience CELL, 1 = far CELL, -1 = unknown yet
+    private int    clusterTagCount = 0;    // how many of the up CELL's 4 tags are visible
+    private String clusterTagIds = "";     // which of them, e.g. "38 39 41"
+    private int    hiveFlipCount = 0;      // times the target CELL switched (≈ HIVE TIPS seen)
     private static final double F                = 400.0;  // suggested feed speed
     private static final double FEEDER_HOLD_RPM  = 0.0;    // stop when not ready
 
@@ -115,7 +245,12 @@ public class TeamBotTeleop_Blue extends OpMode {
     private static final double FEEDER_RPM = 400;
 
     // Targets
-    private static double FLYWHEEL_TARGET_RPM = 2550.;  // +150 for corrected F=13.8
+    // Default launcher speed. Every time the OpMode starts, the target resets to this.
+    private static final double DEFAULT_LAUNCHER_RPM = 2400.0;  // +150 for corrected F=13.8
+
+    // Current target — NOT static, so D-pad / preset / auto-aim changes
+    // are thrown away when the OpMode ends instead of carrying into the next run.
+    private double FLYWHEEL_TARGET_RPM = DEFAULT_LAUNCHER_RPM;
     private static final double FLYWHEEL_TOLERANCE   = 100.0;  // Tighter tolerance to prevent firing during overshoot
 
     // PIDF tuning for flywheel velocity controller (tuned values from FlyWheelTuner.java)
@@ -169,14 +304,15 @@ public class TeamBotTeleop_Blue extends OpMode {
     private static final double ARM_DEG_NEAR = 120.0;      // Arm angle for close shots
     private static final double ARM_DEG_FAR  = 150.0;      // Arm angle for far shots
 
-    private boolean armAutoAim = false;       // Y button enables auto-aim
+    private boolean armAutoAim = false;       // auto-aim mode: no button turns this on now (presets removed); hold gamepad1 X to auto-align
+    private static final double AUTO_AIM_STICK_OVERRIDE = 0.2;  // turn stick beyond this = driver takes over
     private boolean lastArmToggle = false;    // edge detect for toggle
 
 //    private final FlyWheelTuner flywheeltuner = new FlyWheelTuner();
 
-    // Launchers
-//    private final FeederLauncher leftFeederLauncher  = new FeederLauncher();
-//    private final FeederLauncher rightFeederLauncher = new FeederLauncher();
+    // launcher_rights
+//    private final Feederlauncher_right leftFeederlauncher_right  = new Feederlauncher_right();
+//    private final Feederlauncher_right rightFeederlauncher_right = new Feederlauncher_right();
 
     // -----------------------------
     // SYNCHRONIZED FEEDER/INTAKE CONTROL
@@ -190,7 +326,7 @@ public class TeamBotTeleop_Blue extends OpMode {
     // Servo speed matching
     // Left servo: 300° speed servo (standard speed)
     // Right servo: 5-turn super speed servo (needs to be slowed down to match left)
-    private static final double LEFT_SERVO_POWER = -1.0;   // 300° servo at full speed
+    private static final double LEFT_SERVO_POWER = 1.0;   // 300° servo at full speed
     private static final double RIGHT_SERVO_POWER = 0.5;   // Super speed servo - opposite direction, 50% power to match speed (290 RPM * 0.5 ≈ 145 RPM)
 
     // Auto-shoot duration multiplier (when auto-aim is active)
@@ -205,6 +341,11 @@ public class TeamBotTeleop_Blue extends OpMode {
     private boolean lastGp1DpadUp = false;
     private boolean lastGp1DpadDown = false;
     private static final double RPM_STEP = 50.0;
+    private static final double MAX_LAUNCHER_RPM = 2500.0;  // highest launcher speed allowed (D-pad and auto-aim)
+
+    // Edge detection for RPM adjustment (gamepad2 D-pad left/right)
+    private boolean lastGp2DpadLeft  = false;
+    private boolean lastGp2DpadRight = false;
 
     // Synchronized feeding state
     private boolean feedingActive = false;
@@ -238,8 +379,8 @@ public class TeamBotTeleop_Blue extends OpMode {
         backLeft   = getMotor("left_back_drive");
         backRight  = getMotor("right_back_drive");
         intake     = getMotor("intake");
-        flywheel   = getMotorEx("launcher"); // needs DcMotorEx for velocity
-        flywheel2  = getMotorEx("launcher2"); // needs DcMotorEx for velocity
+        flywheel   = getMotorEx("launcher_right"); // needs DcMotorEx for velocity
+        flywheel2  = getMotorEx("launcher_left"); // needs DcMotorEx for velocity
 
 
 //        flywheel   = flywheeltuner.init(telemetry, hardwareMap, gamepad1);
@@ -251,6 +392,7 @@ public class TeamBotTeleop_Blue extends OpMode {
         hasIntake     = (intake     != null);
         hasFlywheel   = (flywheel   != null);
         hasFlywheel2  = (flywheel2  != null);
+        hasAnyFlywheel = hasFlywheel || hasFlywheel2;
 
         // Drivetrain directions
         if (hasFrontLeft)  frontLeft.setDirection(DcMotor.Direction.REVERSE);
@@ -279,7 +421,7 @@ public class TeamBotTeleop_Blue extends OpMode {
             // We'll switch to RUN_USING_ENCODER so .setVelocity() works in loop()
             flywheel.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
             flywheel.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-            flywheel.setDirection(DcMotor.Direction.FORWARD);
+            flywheel.setDirection(LAUNCHER_RIGHT_DIRECTION);   // opposite of left
 
             // Apply tuned PIDF for faster recovery after each ball (must come after RUN_USING_ENCODER)
             PIDFCoefficients flywheelPIDF = new PIDFCoefficients(FLYWHEEL_P, FLYWHEEL_I, FLYWHEEL_D, FLYWHEEL_F);
@@ -293,7 +435,7 @@ public class TeamBotTeleop_Blue extends OpMode {
             // We'll switch to RUN_USING_ENCODER so .setVelocity() works in loop()
             flywheel2.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
             flywheel2.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-            flywheel2.setDirection(DcMotor.Direction.REVERSE);
+            flywheel2.setDirection(LAUNCHER_LEFT_DIRECTION);   // opposite of right
 
             // Apply tuned PIDF for faster recovery after each ball (must come after RUN_USING_ENCODER)
             PIDFCoefficients flywheel2PIDF = new PIDFCoefficients(FLYWHEEL_P, FLYWHEEL_I, FLYWHEEL_D, FLYWHEEL_F);
@@ -314,11 +456,11 @@ public class TeamBotTeleop_Blue extends OpMode {
 
         // LEFT feeder servo
         try {
-            feederServoLeft = hardwareMap.get(CRServo.class, "feederServoLeft");
+            feederServoLeft = hardwareMap.get(CRServo.class, "feeder");
             feederServoLeft.setPower(0.0);
             hasFeederServoLeft = true;
         } catch (Exception e) {
-            telemetry.addLine("⚠️ Left feeder servo not found (name: 'feederServoLeft').");
+            telemetry.addLine("⚠️ Feeder servo not found (name: 'feeder').");
         }
 
         // RIGHT feeder servo
@@ -339,131 +481,90 @@ public class TeamBotTeleop_Blue extends OpMode {
             telemetry.addLine("⚠️ Arm servo not found (name: 'armServo').");
         }
 
-        // Webcam AprilTag Detection (with retry — up to 3 attempts after crash/reboot)
-        for (int camAttempt = 1; camAttempt <= 3; camAttempt++) {
-            try {
-                // Wait for USB stack to release — longer delay on retries to let hardware recover
-                Thread.sleep(camAttempt == 1 ? 1000 : 2000);
-
-                // Create AprilTag processor with optimized settings
-                aprilTag = new AprilTagProcessor.Builder()
-                        .setDrawAxes(false)           // disabled — saves CPU per frame
-                        .setDrawCubeProjection(false) // disabled — most expensive draw call
-                        .setDrawTagOutline(false)      // disabled — saves CPU per frame
-                        .setTagFamily(AprilTagProcessor.TagFamily.TAG_36h11)
-                        .setNumThreads(1)              // 1 thread — frees CPU for USB interrupt handler + camera recovery
-                        .build();
-
-                // Create vision portal with Logitech C270 webcam
-                visionPortal = new VisionPortal.Builder()
-                        .setCamera(hardwareMap.get(WebcamName.class, "Webcam 1"))
-                        .addProcessor(aprilTag)
-                        .setCameraResolution(new android.util.Size(640, 480))
-                        .setStreamFormat(VisionPortal.StreamFormat.MJPEG)
-                        .enableLiveView(false)
-                        .setAutoStopLiveView(true)
-                        .build();
-
-                // Wait up to 3 seconds for camera to reach STREAMING state
-                long webcamTimeout = System.currentTimeMillis() + 3000;
-                while (visionPortal.getCameraState() != VisionPortal.CameraState.STREAMING) {
-                    if (System.currentTimeMillis() > webcamTimeout) {
-                        visionPortal.close();
-                        visionPortal = null;
-                        break;
-                    }
-                    telemetry.addData("Webcam", "Attempt %d/3 — Waiting...", camAttempt);
-                    telemetry.update();
-                    try {
-                        Thread.sleep(50);
-                    } catch (InterruptedException ex) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
-
-                // Success — apply exposure settings and stop retrying
-                if (visionPortal != null) {
-                    try {
-                        ExposureControl exposureControl = visionPortal.getCameraControl(ExposureControl.class);
-                        if (exposureControl != null) {
-                            exposureControl.setMode(ExposureControl.Mode.Manual);
-                            exposureControl.setExposure(currentExposure, TimeUnit.MILLISECONDS);
-                        }
-                        GainControl gainControl = visionPortal.getCameraControl(GainControl.class);
-                        if (gainControl != null) {
-                            gainControl.setGain(currentGain);
-                        }
-                    } catch (Exception ex) {
-                        // Camera controls not supported
-                    }
-                    telemetry.addLine("✅ Webcam connected (attempt " + camAttempt + ")");
-                    break;  // Connected — exit retry loop
-                }
-
-                // This attempt failed — log and retry
-                telemetry.addData("Webcam", "Attempt %d/3 failed — retrying...", camAttempt);
-                telemetry.update();
-
-            } catch (Exception e) {
-                // Clean up failed portal before retrying
-                if (visionPortal != null) {
-                    try { visionPortal.close(); } catch (Exception ex) { /* ignore */ }
-                    visionPortal = null;
-                }
-                if (camAttempt < 3) {
-                    telemetry.addData("Webcam", "Attempt %d/3 error — retrying...", camAttempt);
-                    telemetry.update();
-                }
-            }
-        }
-
-        if (visionPortal == null) {
-            telemetry.addLine("⚠️ Webcam failed after 3 attempts — running without camera");
+        // Limelight 3A AprilTag detection
+        try {
+            limelight = hardwareMap.get(Limelight3A.class, "limelight");
+            limelight.setPollRateHz(100);
+            // Start on the exposure that worked last time (if one was saved)
+            loadSavedExposure();
+            loadSideZero();
+            limelight.pipelineSwitch(EXPOSURE_PIPELINES[exposurePipeIdx]);
+            lastPipeSwitchMs = System.currentTimeMillis();
+            limelight.start();
+            telemetry.addLine("✅ Limelight connected");
+        } catch (Exception e) {
+            limelight = null;
+            telemetry.addLine("⚠️ Limelight not found (name: 'limelight') — running without camera");
         }
 
         // RGB
         light.init(hardwareMap, telemetry, "indicator");
         light.blue();
+
+        // Power monitoring: hubs + every motor that is plugged in
+        hubs = hardwareMap.getAll(LynxModule.class);
+        // BULK READS: all encoder/velocity reads on a hub come back in ONE message per loop
+        // instead of one message each. Cache is cleared at the top of every loop().
+        for (LynxModule hub : hubs) {
+            hub.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL);
+        }
+        powerMotors[CH_FL]     = asEx(frontLeft);
+        powerMotors[CH_FR]     = asEx(frontRight);
+        powerMotors[CH_BL]     = asEx(backLeft);
+        powerMotors[CH_BR]     = asEx(backRight);
+        powerMotors[CH_INTAKE] = asEx(intake);
+        powerMotors[CH_FW_L]   = flywheel2;                         // launcher_left
+        powerMotors[CH_FW_R]   = flywheel;                          // launcher_right
+        powerMotors[CH_FEEDER] = hasFeederMotor ? feederMotor : null;
+
+        // Battery voltage sensor (built into the Control Hub)
+        for (VoltageSensor vs : hardwareMap.voltageSensor) {
+            if (vs.getVoltage() > 0) {
+                batterySensor = vs;
+                batteryVolts = vs.getVoltage();
+                break;
+            }
+        }
     }
 
     @Override
     public void loop() {
         loopCount++;
 
-        // -----------------------------
-        // WEBCAM APRILTAG DETECTION (for auto-orientation AND auto-aim)
-        // -----------------------------
-        webcamTagDetected = false;
-
-        if (visionPortal != null && aprilTag != null) {
-            VisionPortal.CameraState camState = visionPortal.getCameraState();
-
-            // One-shot recovery: if camera enters ERROR state, try resumeStreaming once
-            if (camState == VisionPortal.CameraState.ERROR && !cameraRecoveryAttempted) {
-                cameraRecoveryAttempted = true;
-                try {
-                    visionPortal.resumeStreaming();
-                } catch (Exception e) {
-                    // Recovery failed — camera is lost for this match
-                }
-            }
-
-            // Normal detection — only when camera is actively streaming
-            if (camState == VisionPortal.CameraState.STREAMING) {
-                cameraRecoveryAttempted = false;  // Reset flag so future disconnects can also recover
-
-                List<AprilTagDetection> currentDetections = aprilTag.getDetections();
-                for (AprilTagDetection detection : currentDetections) {
-                    if (detection.id == BLUE_GOAL_TAG_ID && detection.ftcPose != null) {
-                        webcamTagDetected = true;
-                        webcamBearing = detection.ftcPose.bearing;
-                        webcamDistance = detection.ftcPose.range;
-                        break;
-                    }
-                }
-            }
+        // Fresh bulk data for this loop (must happen before any encoder/velocity read)
+        if (hubs != null) {
+            for (LynxModule hub : hubs) hub.clearBulkCache();
         }
+
+        // Loop timing (for the "Loop" telemetry line)
+        long nowNs = System.nanoTime();
+        if (lastLoopNs != 0) {
+            double ms = (nowNs - lastLoopNs) / 1e6;
+            loopMsAvg = (loopMsAvg == 0.0) ? ms : 0.9 * loopMsAvg + 0.1 * ms;
+            if (ms > loopMsMax) loopMsMax = ms;
+        }
+        lastLoopNs = nowNs;
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - loopMaxResetMs >= 1000) {   // show the worst loop of the last second
+            loopMsMaxShown = loopMsMax;
+            loopMsMax = 0.0;
+            loopMaxResetMs = nowMs;
+        }
+
+        // -----------------------------
+        // LIMELIGHT: read tags, then auto-pick exposure if needed
+        // -----------------------------
+        readLimelight();
+        // Scan exposures only when the driver is trying to aim (X held / auto-aim on)
+        updateExposureScan(gamepad1.x || armAutoAim);
+
+        // gamepad1 BACK: "the robot is straight in front of the HIVE now" -> set side angle 0°
+        boolean backNow = gamepad1.back;
+        if (backNow && !lastGp1Back && sideAngleValid && upCell >= 0) {
+            sideZeroDeg[upCell] = sideAngleRawDeg;          // zero for the CELL we're looking at
+            saveSideZero(upCell, sideZeroDeg[upCell]);
+        }
+        lastGp1Back = backNow;
 
         // RGB indicator:
         //   GREEN  = tag detected, aligned (<5°)
@@ -502,7 +603,12 @@ public class TeamBotTeleop_Blue extends OpMode {
         double rx =  gamepad1.right_stick_x;  // rotate right = +1
 
         // AUTO-ORIENTATION: Override rotation when X button is HELD and tag detected
-        boolean autoOrientActive = gamepad1.x;  // Active only while button is held
+        // Turn toward the HIVE when:
+        //   - gamepad1 X is held (any mode), OR
+        //   - auto-aim is ON and the driver isn't using the turn stick
+        //     (push the right stick past 0.2 to take over turning yourself)
+        boolean driverTurning = Math.abs(gamepad1.right_stick_x) > AUTO_AIM_STICK_OVERRIDE;
+        boolean autoOrientActive = gamepad1.x || (armAutoAim && !driverTurning);
 
         if (autoOrientActive && webcamTagDetected) {
             // Calculate correction based on bearing error
@@ -580,13 +686,12 @@ public class TeamBotTeleop_Blue extends OpMode {
 
         if (gp1DpadUpNow && !lastGp1DpadUp) {
             FLYWHEEL_TARGET_RPM += RPM_STEP;
-            armAutoAim = false;
+            if (FLYWHEEL_TARGET_RPM > MAX_LAUNCHER_RPM) FLYWHEEL_TARGET_RPM = MAX_LAUNCHER_RPM;
             activePreset = "Manual";
         }
         if (gp1DpadDownNow && !lastGp1DpadDown) {
             FLYWHEEL_TARGET_RPM -= RPM_STEP;
             if (FLYWHEEL_TARGET_RPM < 0) FLYWHEEL_TARGET_RPM = 0;
-            armAutoAim = false;
             activePreset = "Manual";
         }
 
@@ -594,71 +699,34 @@ public class TeamBotTeleop_Blue extends OpMode {
         lastGp1DpadDown = gp1DpadDownNow;
 
         //----------------------------------
-        // 2c. CAMERA EXPOSURE/GAIN — GP1 bumpers (LB/RB) + D-pad L/R
+        // 2c. GAMEPAD2 D-PAD LEFT/RIGHT: ADJUST LAUNCHER RPM ±50
+        //     LEFT = slower (-50), RIGHT = faster (+50). One step per press.
         //----------------------------------
-        if (visionPortal != null) {
-            ExposureControl expCtrl = visionPortal.getCameraControl(ExposureControl.class);
-            GainControl gainCtrl = visionPortal.getCameraControl(GainControl.class);
+        boolean gp2DpadLeftNow  = gamepad2.dpad_left;
+        boolean gp2DpadRightNow = gamepad2.dpad_right;
 
-            // RB = increase exposure (brighter)
-            boolean rbNow = gamepad1.right_bumper;
-            if (rbNow && !lastGp1RB && expCtrl != null) {
-                long maxExp = expCtrl.getMaxExposure(TimeUnit.MILLISECONDS);
-                currentExposure = Math.min(currentExposure + EXPOSURE_STEP, maxExp);
-                expCtrl.setExposure(currentExposure, TimeUnit.MILLISECONDS);
-                CameraSettings.exposure = currentExposure;
-                CameraSettings.save(hardwareMap);
-            }
-            lastGp1RB = rbNow;
-
-            // LB = decrease exposure (darker)
-            boolean lbNow = gamepad1.left_bumper;
-            if (lbNow && !lastGp1LB && expCtrl != null) {
-                long minExp = expCtrl.getMinExposure(TimeUnit.MILLISECONDS);
-                currentExposure = Math.max(currentExposure - EXPOSURE_STEP, minExp);
-                expCtrl.setExposure(currentExposure, TimeUnit.MILLISECONDS);
-                CameraSettings.exposure = currentExposure;
-                CameraSettings.save(hardwareMap);
-            }
-            lastGp1LB = lbNow;
-
-            // D-pad RIGHT = increase gain
-            boolean drNow = gamepad1.dpad_right;
-            if (drNow && !lastGp1DpadRight && gainCtrl != null) {
-                int maxGain = gainCtrl.getMaxGain();
-                currentGain = Math.min(currentGain + GAIN_STEP, maxGain);
-                gainCtrl.setGain(currentGain);
-                CameraSettings.gain = currentGain;
-                CameraSettings.save(hardwareMap);
-            }
-            lastGp1DpadRight = drNow;
-
-            // D-pad LEFT = decrease gain
-            boolean dlNow = gamepad1.dpad_left;
-            if (dlNow && !lastGp1DpadLeft && gainCtrl != null) {
-                int minGain = gainCtrl.getMinGain();
-                currentGain = Math.max(currentGain - GAIN_STEP, minGain);
-                gainCtrl.setGain(currentGain);
-                CameraSettings.gain = currentGain;
-                CameraSettings.save(hardwareMap);
-            }
-            lastGp1DpadLeft = dlNow;
+        if (gp2DpadRightNow && !lastGp2DpadRight) {
+            FLYWHEEL_TARGET_RPM += RPM_STEP;
+            if (FLYWHEEL_TARGET_RPM > MAX_LAUNCHER_RPM) FLYWHEEL_TARGET_RPM = MAX_LAUNCHER_RPM;
+            activePreset = "Manual";
+        }
+        if (gp2DpadLeftNow && !lastGp2DpadLeft) {
+            FLYWHEEL_TARGET_RPM -= RPM_STEP;
+            if (FLYWHEEL_TARGET_RPM < 0) FLYWHEEL_TARGET_RPM = 0;
+            activePreset = "Manual";
         }
 
-        //----------------------------------
-        // 3. AUTO-AIM — updates RPM and arm angle whenever tag is visible
-        //----------------------------------
-        if (armAutoAim && webcamTagDetected && hasArmServo) {
-            // Use new piecewise linear equations for both angle and RPM
-            double targetAngle = distToRPM.getArmAngleForDistance(webcamDistance);
-            double targetPos = degToServoPos(targetAngle);
-            armServo.setPosition(targetPos);
+        lastGp2DpadLeft  = gp2DpadLeftNow;
+        lastGp2DpadRight = gp2DpadRightNow;
 
-            // Update flywheel RPM based on detected distance
-            if (hasFlywheel) {
-                FLYWHEEL_TARGET_RPM = distToRPM.getFlywheelRPMForDistance(webcamDistance);
-            }
-        }
+
+
+        //----------------------------------
+        // 3. AUTO-AIM — now ONLY turns the robot to face the HIVE (see section 1).
+        //    It does NOT change launcher RPM or arm angle anymore; those stay
+        //    wherever the presets / D-pad / bumpers put them.
+        //    (Old distance -> RPM/angle code is still in RPM_per_dist if we want it back.)
+        //----------------------------------
 
         //----------------------------------
         // 4. SYNCHRONIZED FEEDER/INTAKE (A BUTTON)
@@ -706,42 +774,9 @@ public class TeamBotTeleop_Blue extends OpMode {
                 intake.setPower(gamepad2.x ? 1.0 : -1.0);
             }
 
-            // EXCLUSIVE SERVO CONTROL with optional gap between servos
-            if (timeInCycle < effectiveServoDelay) {
-                // Phase 1: LEFT servo running
-                if (hasFeederServoLeft) {
-                    feederServoLeft.setPower(LEFT_SERVO_POWER);
-                }
-                if (hasFeederServoRight) {
-                    feederServoRight.setPower(0.0);
-                }
-
-            } else if (timeInCycle < effectiveServoDelay + gapDuration) {
-                // Phase 2: GAP after left servo (both servos OFF)
-                if (hasFeederServoLeft) {
-                    feederServoLeft.setPower(0.0);
-                }
-                if (hasFeederServoRight) {
-                    feederServoRight.setPower(0.0);
-                }
-
-            } else if (timeInCycle < effectiveServoDelay * 2.0 + gapDuration) {
-                // Phase 3: RIGHT servo running
-                if (hasFeederServoLeft) {
-                    feederServoLeft.setPower(0.0);
-                }
-                if (hasFeederServoRight) {
-                    feederServoRight.setPower(RIGHT_SERVO_POWER);
-                }
-
-            } else {
-                // Phase 4: GAP after right servo (both servos OFF)
-                if (hasFeederServoLeft) {
-                    feederServoLeft.setPower(0.0);
-                }
-                if (hasFeederServoRight) {
-                    feederServoRight.setPower(0.0);
-                }
+            // SINGLE FEEDER: run continuously while feeding is active
+            if (hasFeederServoLeft) {
+                feederServoLeft.setPower(LEFT_SERVO_POWER);
             }
         } else {
             // Feeding stopped: turn everything off
@@ -773,33 +808,20 @@ public class TeamBotTeleop_Blue extends OpMode {
         }
 
         //----------------------------------
-        // 5. MANUAL FEEDER SERVO CONTROL (D-PAD LEFT/RIGHT - OVERRIDE)
+        // 5. FEEDER SERVOS OFF WHEN NOT FEEDING
+        //    (D-pad left/right used to run these by hand; they now adjust
+        //     launcher RPM — see section 2c. Use gamepad2 A to feed.)
         //----------------------------------
-        // Allow manual override when NOT in feeding mode
         if (!feedingActive) {
-            double leftServoPower = 0.0;
-            double rightServoPower = 0.0;
-
-            if (gamepad2.dpad_left) {
-                leftServoPower = -1.0;
-            }
-            if (gamepad2.dpad_right) {
-                rightServoPower = 1.0;
-            }
-
-            if (hasFeederServoLeft) {
-                feederServoLeft.setPower(leftServoPower);
-            }
-            if (hasFeederServoRight) {
-                feederServoRight.setPower(rightServoPower);
-            }
+            if (hasFeederServoLeft)  feederServoLeft.setPower(0.0);
+            if (hasFeederServoRight) feederServoRight.setPower(0.0);
         }
 
         //----------------------------------
         // 6. ARM SERVO CONTROL (ONE STEP PER PRESS)
-        // Only allow manual control when auto-aim is OFF
+        // Works in every mode — auto-aim no longer moves the arm
         //----------------------------------
-        if (hasArmServo && !armAutoAim) {
+        if (hasArmServo) {
             double servoPos = armServo.getPosition();
 
             boolean rbNow = gamepad2.right_bumper;
@@ -822,77 +844,47 @@ public class TeamBotTeleop_Blue extends OpMode {
         }
 
         // ----------------------------------
-        // 7. PRESETS — one-click toggle (Y, RT, LT)
-        // Pressing active preset returns to auto-aim
-        // Y   -> 120° / 3000 RPM
-        // RT  -> 150° / 2550 RPM
-        // LT  -> 180° / 2350 RPM
+        // 7. PRESETS — REMOVED (Y / RT / LT no longer change RPM or arm angle).
+        //    Launcher RPM: D-pad (gamepad1 up/down, gamepad2 left/right).
+        //    Arm angle:    gamepad2 bumpers.
         // ----------------------------------
-        if (hasArmServo && hasFlywheel) {
-
-            // Y preset — edge-detect toggle
-            boolean yNow = gamepad2.y;
-            if (yNow && !lastYButton) {
-                if (activePreset.equals("Y")) {
-                    armAutoAim = true;
-                    activePreset = "";
-                } else {
-                    armAutoAim = false;
-                    activePreset = "Y";
-                    armServo.setPosition(degToServoPos(120.0));
-                    FLYWHEEL_TARGET_RPM = 3000.0;
-                }
-            }
-            lastYButton = yNow;
-
-            // RT preset — edge-detect on trigger threshold
-            boolean rtNow = gamepad2.right_trigger > 0.5;
-            if (rtNow && !lastRTrigger) {
-                if (activePreset.equals("RT")) {
-                    armAutoAim = true;
-                    activePreset = "";
-                } else {
-                    armAutoAim = false;
-                    activePreset = "RT";
-                    armServo.setPosition(degToServoPos(150.0));
-                    FLYWHEEL_TARGET_RPM = 2550.0;
-                }
-            }
-            lastRTrigger = rtNow;
-
-            // LT preset — edge-detect on trigger threshold
-            boolean ltNow = gamepad2.left_trigger > 0.5;
-            if (ltNow && !lastLTrigger) {
-                if (activePreset.equals("LT")) {
-                    armAutoAim = true;
-                    activePreset = "";
-                } else {
-                    armAutoAim = false;
-                    activePreset = "LT";
-                    armServo.setPosition(degToServoPos(180.0));
-                    FLYWHEEL_TARGET_RPM = 2350.0;
-                }
-            }
-            lastLTrigger = ltNow;
-        }
 
         //----------------------------------
         // 9. FLYWHEEL + FEEDER MOTOR SEQUENCE
         //----------------------------------
-        if (hasFlywheel) {
-            // Spin up flywheel to target velocity
+        if (hasAnyFlywheel) {
+            // Spin up whichever launcher(s) are plugged in. Same speed for both;
+            // the opposite spin comes from LAUNCHER_LEFT/RIGHT_DIRECTION set in init().
             double targetTPS = rpmToTicksPerSec(FLYWHEEL_TARGET_RPM, FLYWHEEL_TPR);
-            flywheel.setVelocity(targetTPS);
-            if (hasFlywheel2){flywheel2.setVelocity(targetTPS);}
+            // Only send when the target changed (or as a periodic safety re-send)
+            loopsSinceFlywheelSend++;
+            if (targetTPS != lastSentFlywheelTPS || loopsSinceFlywheelSend >= RESEND_EVERY_LOOPS) {
+                if (hasFlywheel)  flywheel.setVelocity(targetTPS);
+                if (hasFlywheel2) flywheel2.setVelocity(targetTPS);
+                lastSentFlywheelTPS = targetTPS;
+                loopsSinceFlywheelSend = 0;
+            }
 
             // Read actual RPM — throttled to every 5th loop to reduce blocking USB reads
             // (PIDF runs on motor controller hardware, so flywheel stays at speed between reads)
             if (loopCount % 5 == 0) {
-                cachedFlywheelRPM = ticksPerSecToRPM(flywheel.getVelocity(), FLYWHEEL_TPR);
+                if (hasFlywheel) {
+                    cachedFlywheelRPM = ticksPerSecToRPM(flywheel.getVelocity(), FLYWHEEL_TPR);
+                }
+                if (hasFlywheel2) {
+                    cachedFlywheel2RPM = ticksPerSecToRPM(flywheel2.getVelocity(), FLYWHEEL_TPR);
+                }
             }
 
-            double currentRPM = cachedFlywheelRPM;
-            boolean atSpeed = Math.abs(currentRPM - FLYWHEEL_TARGET_RPM) <= FLYWHEEL_TOLERANCE;
+            // "At speed" only when EVERY launcher that is plugged in is within tolerance
+            boolean rightOk = !hasFlywheel  || Math.abs(cachedFlywheelRPM  - FLYWHEEL_TARGET_RPM) <= FLYWHEEL_TOLERANCE;
+            boolean leftOk  = !hasFlywheel2 || Math.abs(cachedFlywheel2RPM - FLYWHEEL_TARGET_RPM) <= FLYWHEEL_TOLERANCE;
+            boolean atSpeed = rightOk && leftOk;
+
+            // For stats: average of the launchers that are present
+            double currentRPM = (hasFlywheel && hasFlywheel2)
+                    ? (cachedFlywheelRPM + cachedFlywheel2RPM) / 2.0
+                    : (hasFlywheel ? cachedFlywheelRPM : cachedFlywheel2RPM);
 
             // Track flywheel stats only during auto-shoot
             if (feedingActive && loopCount % 5 == 0) {
@@ -922,38 +914,134 @@ public class TeamBotTeleop_Blue extends OpMode {
             // Run feeder motor only when flywheel is stably at speed
             if (hasFeederMotor) {
                 if (inToleranceCount >= IN_TOLERANCE_REQUIRED) {
-                    feederMotor.setVelocity(rpmToTicksPerSec(FEEDER_RPM, FEEDER_TPR));
+                    double feederTPS = rpmToTicksPerSec(FEEDER_RPM, FEEDER_TPR);
+                    loopsSinceFeederSend++;
+                    if (feederTPS != lastSentFeederTPS || loopsSinceFeederSend >= RESEND_EVERY_LOOPS) {
+                        feederMotor.setVelocity(feederTPS);
+                        lastSentFeederTPS = feederTPS;
+                        loopsSinceFeederSend = 0;
+                    }
                 }
             }
 
-            telemetry.addData("Flywheel", "Target %.0f RPM | Now %.0f RPM %s",
-                    FLYWHEEL_TARGET_RPM, currentRPM, atSpeed ? "(near target)" : "");
         }
 
         //----------------------------------
         // 10. TELEMETRY — condensed for Driver Station
         //----------------------------------
-        if (visionPortal != null) {
-            telemetry.addData("Cam", "%.0f FPS | Exp %dms | Gain %d", visionPortal.getFps(), currentExposure, currentGain);
+
+        // --- LOOP TIME ---
+        telemetry.addData("Loop", "%.1f ms avg (%.0f Hz) | worst %.0f ms",
+                loopMsAvg, loopMsAvg > 0 ? 1000.0 / loopMsAvg : 0.0, loopMsMaxShown);
+
+        // --- BATTERY ---
+        if (batterySensor != null) {
+            // Read every 10th loop (it's a hub read) and smooth out dips when motors load up
+            if (loopCount % 10 == 0) {
+                double v = batterySensor.getVoltage();
+                if (v > 0) batteryVolts = 0.8 * batteryVolts + 0.2 * v;
+            }
+            double pct = (batteryVolts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100.0;
+            pct = Math.max(0.0, Math.min(100.0, pct));
+            telemetry.addData("Battery", "%.0f%% (%.2f V)%s",
+                    pct, batteryVolts, batteryVolts < BATTERY_LOW_V ? "  LOW - SWAP" : "");
         } else {
-            telemetry.addData("Cam", "DOWN");
+            telemetry.addData("Battery", "no voltage sensor");
         }
 
-        if (webcamTagDetected) {
-            telemetry.addData("Tag", "%.0f\" @ %.0f°", webcamDistance, webcamBearing);
-        } else {
-            telemetry.addData("Tag", "No Tag");
+        // --- POWER USAGE (who is using the battery) ---
+        // Turned off: set SHOW_POWER_USAGE = true to bring the POWER section back.
+        // (When off, the current readings are skipped too, so the loop runs faster.)
+        if (SHOW_POWER_USAGE) {
+            updatePowerReadings();
+            showPowerTelemetry();
         }
 
-        // Auto-aim / preset state with RPM and angle
-        if (hasArmServo && hasFlywheel) {
-            double armDeg = servoPosToDeg(armServo.getPosition());
-            if (armAutoAim) {
-                telemetry.addData("Mode", "Auto | %.0f RPM | %.0f°", FLYWHEEL_TARGET_RPM, armDeg);
+        // --- FLYWHEEL SPEED ---
+        if (hasAnyFlywheel) {
+            telemetry.addData("FW Target", "%.0f RPM", FLYWHEEL_TARGET_RPM);
+            if (hasFlywheel2) {
+                boolean leftAtSpeed = Math.abs(cachedFlywheel2RPM - FLYWHEEL_TARGET_RPM) <= FLYWHEEL_TOLERANCE;
+                telemetry.addData("FW Left", "%.0f RPM (%+.0f) %s [%s]",
+                        cachedFlywheel2RPM, cachedFlywheel2RPM - FLYWHEEL_TARGET_RPM,
+                        leftAtSpeed ? "READY" : "...", LAUNCHER_LEFT_DIRECTION);
             } else {
-                telemetry.addData("Mode", "%s | %.0f RPM | %.0f°", activePreset, FLYWHEEL_TARGET_RPM, armDeg);
+                telemetry.addData("FW Left", "NOT FOUND (launcher_left)");
+            }
+            if (hasFlywheel) {
+                boolean rightAtSpeed = Math.abs(cachedFlywheelRPM - FLYWHEEL_TARGET_RPM) <= FLYWHEEL_TOLERANCE;
+                telemetry.addData("FW Right", "%.0f RPM (%+.0f) %s [%s]",
+                        cachedFlywheelRPM, cachedFlywheelRPM - FLYWHEEL_TARGET_RPM,
+                        rightAtSpeed ? "READY" : "...", LAUNCHER_RIGHT_DIRECTION);
+            } else {
+                telemetry.addData("FW Right", "NOT FOUND (launcher_right)");
+            }
+        } else {
+            telemetry.addData("FW", "NO LAUNCHERS FOUND (launcher_left / launcher_right)");
+        }
+
+        // --- LIMELIGHT / APRILTAG ---
+        if (limelight == null) {
+            telemetry.addData("Limelight", "NOT FOUND");
+        } else {
+            // getStatus() is a slow request to the camera — refresh the FPS once per second
+            if (nowMs - lastLlStatusMs >= LL_STATUS_PERIOD_MS) {
+                try {
+                    LLStatus st = limelight.getStatus();
+                    cachedLlFps       = st.getFps();
+                    cachedLlPipeIndex = st.getPipelineIndex();
+                    cachedLlPipeType  = st.getPipelineType();
+                } catch (Exception e) {
+                    cachedLlFps = 0.0;
+                    cachedLlPipeType = "status error";
+                }
+                lastLlStatusMs = nowMs;
+            }
+            telemetry.addData("Limelight", "%.0f FPS | %s",
+                    cachedLlFps,
+                    llResultValid ? "target found" : "no target");
+
+            // --- DIAGNOSTICS: what is the camera actually doing? ---
+            boolean aprilTagPipe = cachedLlPipeType != null
+                    && cachedLlPipeType.toLowerCase().contains("fiducial");
+            telemetry.addData("LL Pipeline", "#%d %s%s",
+                    cachedLlPipeIndex, cachedLlPipeType,
+                    aprilTagPipe ? " (AprilTag OK)" : "  <-- NOT AprilTag! set pipeline 0 to AprilTag");
+            if (cachedLlPipeIndex >= 0 && cachedLlPipeIndex != EXPOSURE_PIPELINES[exposurePipeIdx]
+                    && System.currentTimeMillis() - lastPipeSwitchMs > 2000) {
+                telemetry.addLine("  ! Camera is on pipeline " + cachedLlPipeIndex
+                        + ", code asked for " + EXPOSURE_PIPELINES[exposurePipeIdx]);
+            }
+            addExposureTelemetry();
+            if (!llHaveResult) {
+                telemetry.addData("LL Result", "none yet (camera still booting?)");
+            } else {
+                telemetry.addData("LL Result", "frame age %d ms | tags in view: %d%s",
+                        llFrameAgeMs, llTagCount,
+                        llFrameAgeMs > 500 ? "  <-- STALE, camera not updating" : "");
+            }
+            if (webcamTagDetected) {
+                telemetry.addData("Blue HIVE", "%s CELL up | %d/4 tags (%s)",
+                        CELL_NAMES[upCell], clusterTagCount, clusterTagIds);
+                telemetry.addData("Target", "%.0f\" @ %.1f° (center of cluster)",
+                        webcamDistance, webcamBearing);
+                if (!sideAngleValid) {
+                    telemetry.addData("Side angle", "-- (needs 3D on in the Limelight pipeline)");
+                } else if (Double.isNaN(sideZeroDeg[upCell])) {
+                    telemetry.addData("Side angle", "raw %.0f° - not zeroed for %s CELL: stand straight in front, press gp1 BACK",
+                            sideAngleRawDeg, CELL_NAMES[upCell]);
+                } else {
+                    double side = wrapDeg(sideAngleRawDeg - sideZeroDeg[upCell]);
+                    telemetry.addData("Side angle", "%+.0f° from straight-on%s",
+                            side, Math.abs(side) <= 5 ? "  (STRAIGHT ON)" : "");
+                }
+            } else if (llTagCount > 0) {
+                telemetry.addData("Blue HIVE", "NOT SEEN (sees other ids: %s)", llTagIds);
+            } else {
+                telemetry.addData("Blue HIVE", "NOT SEEN - no tags in view");
             }
         }
+
 
         if (feedingActive) {
             double delay = rightServoDelay * (armAutoAim ? AUTO_SHOOT_DURATION_MULTIPLIER : 1.0);
@@ -962,7 +1050,7 @@ public class TeamBotTeleop_Blue extends OpMode {
             telemetry.addData("Feed", "OFF");
         }
 
-        if (feedingActive && hasFlywheel) {
+        if (feedingActive && hasAnyFlywheel) {
             double avgOver = overshootCount > 0 ? overshootSum / overshootCount : 0;
             double avgUnder = undershootCount > 0 ? undershootSum / undershootCount : 0;
             long avgRec = recoveryCount > 0 ? recoverySum / recoveryCount : 0;
@@ -972,6 +1060,322 @@ public class TeamBotTeleop_Blue extends OpMode {
         telemetry.addData("Intake", gamepad2.x ? "REV" : (gamepad2.b ? "RUN" : "---"));
 
         telemetry.update();
+    }
+
+    // -------------------------------------------------
+    // LIMELIGHT READ — fills webcamTagDetected / webcamBearing / webcamDistance etc.
+    // Called from loop() AND init_loop() so INIT can find the tags too.
+    // -------------------------------------------------
+    private void readLimelight() {
+        // -----------------------------
+        // WEBCAM APRILTAG DETECTION (for auto-orientation AND auto-aim)
+        // -----------------------------
+        webcamTagDetected = false;
+        sideAngleValid = false;
+        llResultValid = false;
+        llTagCount = 0;
+        llTagIds = "";
+        webcamTagId = -1;
+        clusterTagCount = 0;
+        clusterTagIds = "";
+        // NOTE: upCell is NOT reset — we remember the last up CELL between loops
+
+        if (limelight != null) {
+            LLResult result = limelight.getLatestResult();
+            llHaveResult = (result != null);
+            llFrameAgeMs = (result != null) ? result.getStaleness() : -1;
+            llResultPipeIndex = (result != null) ? result.getPipelineIndex() : -1;
+            if (result != null && result.isValid()) {
+                llResultValid = true;
+                List<LLResultTypes.FiducialResult> tags = result.getFiducialResults();
+                llTagCount = tags.size();
+                StringBuilder ids = new StringBuilder();
+                for (LLResultTypes.FiducialResult t : tags) {
+                    ids.append(t.getFiducialId()).append(' ');
+                }
+                llTagIds = ids.toString().trim();
+
+                // -------------------------------------------------
+                // BLUE HIVE CLUSTER TRACKING
+                // Each blue CELL has a 4-tag cluster on its underside.
+                // Sum up each cluster separately so we can (1) tell which
+                // CELL is facing up and (2) aim at the CENTER of all 4 tags
+                // instead of whichever single tag happened to be first.
+                // -------------------------------------------------
+                double[] sumTx   = new double[2];   // [0] = audience CELL, [1] = far CELL
+                double[] sumTy   = new double[2];
+                double[] sumDist = new double[2];
+                double[] sumSideSin = new double[2];   // side angle, averaged as a direction
+                double[] sumSideCos = new double[2];
+                int[]    sideCount  = new int[2];
+                int[]    count   = new int[2];
+                StringBuilder[] clusterIds = { new StringBuilder(), new StringBuilder() };
+
+                for (LLResultTypes.FiducialResult tag : tags) {
+                    int c = blueCellForTag(tag.getFiducialId());
+                    if (c < 0) continue;              // not a blue CELL tag
+                    sumTx[c] += tag.getTargetXDegrees();
+                    sumTy[c] += tag.getTargetYDegrees();
+                    Pose3D p = tag.getTargetPoseCameraSpace();
+                    double px = p.getPosition().x, py = p.getPosition().y, pz = p.getPosition().z;
+                    sumDist[c] += Math.sqrt(px * px + py * py + pz * pz) * 39.3701;  // meters -> inches
+                    // Where is the camera, seen from the tag? (tag's own x/y plane = flat under the CELL)
+                    try {
+                        Pose3D cam = tag.getCameraPoseTargetSpace();
+                        double cx = cam.getPosition().x, cy = cam.getPosition().y;
+                        if (Math.abs(cx) + Math.abs(cy) > 1e-6) {
+                            double a = Math.atan2(cx, cy);
+                            sumSideSin[c] += Math.sin(a);
+                            sumSideCos[c] += Math.cos(a);
+                            sideCount[c]++;
+                        }
+                    } catch (Exception e) {
+                        // no 3D pose for this tag — skip it for the side angle
+                    }
+                    count[c]++;
+                    clusterIds[c].append(tag.getFiducialId()).append(' ');
+                }
+
+                // Pick the UP-facing CELL.
+                // Only one cluster seen -> that's it.
+                // Both seen -> the one higher in the image (larger ty) is the raised CELL.
+                // HYSTERESIS: stick with the current CELL unless the other is clearly higher,
+                // so the target doesn't flicker when both are barely in view.
+                int chosen = -1;
+                if (count[0] > 0 && count[1] == 0) {
+                    chosen = 0;
+                } else if (count[1] > 0 && count[0] == 0) {
+                    chosen = 1;
+                } else if (count[0] > 0 && count[1] > 0) {
+                    double ty0 = sumTy[0] / count[0];
+                    double ty1 = sumTy[1] / count[1];
+                    if (upCell >= 0 && Math.abs(ty0 - ty1) < CELL_SWITCH_MARGIN_DEG) {
+                        chosen = upCell;              // too close to call: keep current
+                    } else {
+                        chosen = (ty0 > ty1) ? 0 : 1;
+                    }
+                }
+
+                if (chosen >= 0) {
+                    if (upCell >= 0 && chosen != upCell) {
+                        hiveFlipCount++;              // target CELL changed -> HIVE probably TIPPED
+                    }
+                    upCell = chosen;
+                    webcamTagDetected = true;
+                    clusterTagCount = count[chosen];
+                    clusterTagIds = clusterIds[chosen].toString().trim();
+                    webcamTagId = -1;                 // aiming at the cluster, not one tag
+                    // Limelight tx is + to the right; our bearing is + to the left, so flip the sign
+                    webcamBearing  = -(sumTx[chosen] / count[chosen]);
+                    webcamDistance =   sumDist[chosen] / count[chosen];
+                    if (sideCount[chosen] > 0) {
+                        sideAngleRawDeg = Math.toDegrees(Math.atan2(sumSideSin[chosen], sumSideCos[chosen]));
+                        sideAngleValid = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------
+    // EXPOSURE AUTO-SCAN
+    // Each pipeline in EXPOSURE_PIPELINES is a copy of the AprilTag pipeline with a
+    // different exposure (set up in the Limelight web page). If the blue HIVE tags
+    // aren't found, try the next one; as soon as they're found, LOCK on that pipeline.
+    // -------------------------------------------------
+    private void updateExposureScan(boolean scanAllowed) {
+        if (limelight == null) return;
+        long now = System.currentTimeMillis();
+
+        // Found the tags on the current pipeline -> lock it in
+        if (webcamTagDetected && llResultPipeIndex == EXPOSURE_PIPELINES[exposurePipeIdx]) {
+            exposureLocked = true;
+            exposureFullPasses = 0;
+            lastBlueTagSeenMs = now;
+            // Remember it for next time (only writes when it actually changed)
+            if (EXPOSURE_PIPELINES[exposurePipeIdx] != savedExposurePipe) {
+                saveExposure(EXPOSURE_PIPELINES[exposurePipeIdx]);
+            }
+            return;
+        }
+
+        if (!scanAllowed) return;
+        // Don't scan just because the robot briefly looked away
+        if (lastBlueTagSeenMs != 0 && now - lastBlueTagSeenMs < LOST_BEFORE_SCAN_MS) return;
+        // Give the camera time to actually switch and produce frames on the new pipeline
+        if (now - lastPipeSwitchMs < PIPE_SETTLE_MS) return;
+
+        // Next exposure
+        exposurePipeIdx = (exposurePipeIdx + 1) % EXPOSURE_PIPELINES.length;
+        if (exposurePipeIdx == 0) exposureFullPasses++;
+        limelight.pipelineSwitch(EXPOSURE_PIPELINES[exposurePipeIdx]);
+        lastPipeSwitchMs = now;
+        exposureLocked = false;
+    }
+
+    // Side-angle zero: load / save (same storage as the exposure)
+    private void loadSideZero() {
+        try {
+            SharedPreferences prefs = hardwareMap.appContext
+                    .getSharedPreferences(LL_PREFS, Context.MODE_PRIVATE);
+            for (int c = 0; c < 2; c++) {
+                if (prefs.contains(KEY_SIDE_ZERO + c)) {
+                    sideZeroDeg[c] = prefs.getFloat(KEY_SIDE_ZERO + c, 0f);
+                }
+            }
+        } catch (Exception e) {
+            sideZeroDeg[0] = Double.NaN;
+            sideZeroDeg[1] = Double.NaN;
+        }
+    }
+
+    private void saveSideZero(int cell, double zeroDeg) {
+        try {
+            SharedPreferences prefs = hardwareMap.appContext
+                    .getSharedPreferences(LL_PREFS, Context.MODE_PRIVATE);
+            prefs.edit().putFloat(KEY_SIDE_ZERO + cell, (float) zeroDeg).apply();
+        } catch (Exception e) {
+            // not saved — still works until the program stops
+        }
+    }
+
+    // Keep an angle between -180 and +180
+    private double wrapDeg(double d) {
+        while (d > 180)  d -= 360;
+        while (d < -180) d += 360;
+        return d;
+    }
+
+    // Load the saved exposure pipeline and start from it
+    private void loadSavedExposure() {
+        try {
+            SharedPreferences prefs = hardwareMap.appContext
+                    .getSharedPreferences(LL_PREFS, Context.MODE_PRIVATE);
+            savedExposurePipe = prefs.getInt(KEY_EXPOSURE_PIPE, -1);
+        } catch (Exception e) {
+            savedExposurePipe = -1;
+        }
+        exposurePipeIdx = 0;
+        for (int i = 0; i < EXPOSURE_PIPELINES.length; i++) {
+            if (EXPOSURE_PIPELINES[i] == savedExposurePipe) { exposurePipeIdx = i; break; }
+        }
+    }
+
+    // Save the exposure pipeline that found the tags
+    private void saveExposure(int pipeline) {
+        try {
+            SharedPreferences prefs = hardwareMap.appContext
+                    .getSharedPreferences(LL_PREFS, Context.MODE_PRIVATE);
+            prefs.edit().putInt(KEY_EXPOSURE_PIPE, pipeline).apply();   // apply() = saves in background
+            savedExposurePipe = pipeline;
+        } catch (Exception e) {
+            // If saving fails, keep running — it just won't be remembered
+        }
+    }
+
+    private void addExposureTelemetry() {
+        if (limelight == null) return;
+        int pipe = EXPOSURE_PIPELINES[exposurePipeIdx];
+        if (exposureLocked) {
+            telemetry.addData("Exposure", "pipeline %d LOCKED (%d of %d)%s",
+                    pipe, exposurePipeIdx + 1, EXPOSURE_PIPELINES.length,
+                    pipe == savedExposurePipe ? " - saved" : "");
+        } else if (exposureFullPasses > 0) {
+            telemetry.addData("Exposure", "tried all %d pipelines %d time(s) - NOT FOUND (now %d)",
+                    EXPOSURE_PIPELINES.length, exposureFullPasses, pipe);
+        } else if (savedExposurePipe >= 0 && pipe == savedExposurePipe) {
+            telemetry.addData("Exposure", "using saved pipeline %d - checking...", pipe);
+        } else {
+            telemetry.addData("Exposure", "scanning... pipeline %d (%d of %d)",
+                    pipe, exposurePipeIdx + 1, EXPOSURE_PIPELINES.length);
+        }
+    }
+
+    // -------------------------------------------------
+    // POWER: read ONE current channel per loop (each read is a slow hub call),
+    // then add amps x time to that channel's mAh total.
+    // Channel order: 8 motors, then the hub totals.
+    // -------------------------------------------------
+    private void updatePowerReadings() {
+        int numChannels = NUM_MOTOR_CH + 1;
+        // Skip channels with no motor so every loop does a useful read
+        for (int tries = 0; tries < numChannels; tries++) {
+            int ch = powerReadIdx;
+            powerReadIdx = (powerReadIdx + 1) % numChannels;
+            long now = System.nanoTime();
+
+            if (ch < NUM_MOTOR_CH) {
+                if (powerMotors[ch] == null) continue;
+                double a = powerMotors[ch].getCurrent(CurrentUnit.AMPS);
+                if (motorLastNs[ch] != 0) {
+                    double hours = (now - motorLastNs[ch]) / 3.6e12;   // ns -> hours
+                    motorMah[ch] += a * hours * 1000.0;
+                }
+                motorAmps[ch] = a;
+                motorLastNs[ch] = now;
+                return;
+            } else {
+                if (hubs == null || hubs.isEmpty()) continue;
+                double a = 0.0;
+                for (LynxModule hub : hubs) a += hub.getCurrent(CurrentUnit.AMPS);
+                if (hubLastNs != 0) {
+                    double hours = (now - hubLastNs) / 3.6e12;
+                    hubMah += a * hours * 1000.0;
+                }
+                hubAmps = a;
+                hubLastNs = now;
+                return;
+            }
+        }
+    }
+
+    private void showPowerTelemetry() {
+        double driveA = 0, driveMah = 0, motorsA = 0, motorsMah = 0;
+        for (int ch = 0; ch < NUM_MOTOR_CH; ch++) {
+            if (powerMotors[ch] == null) continue;
+            motorsA   += motorAmps[ch];
+            motorsMah += motorMah[ch];
+            if (ch <= CH_BR) { driveA += motorAmps[ch]; driveMah += motorMah[ch]; }
+        }
+        // "Other" = everything that isn't a motor: servos, Limelight, the hubs themselves
+        double otherA   = Math.max(0.0, hubAmps - motorsA);
+        double otherMah = Math.max(0.0, hubMah  - motorsMah);
+        double watts = hubAmps * batteryVolts;
+
+        telemetry.addLine("== POWER (now | used since PLAY) ==");
+        telemetry.addData("Total", "%.1f A (%.0f W) | %.0f mAh = %.0f%% of battery",
+                hubAmps, watts, hubMah, hubMah / BATTERY_CAPACITY_MAH * 100.0);
+        telemetry.addData("Drive", "%.1f A | %.0f mAh  [FL %.1f FR %.1f BL %.1f BR %.1f]",
+                driveA, driveMah,
+                motorAmps[CH_FL], motorAmps[CH_FR], motorAmps[CH_BL], motorAmps[CH_BR]);
+        addPowerLine("FW Left",  CH_FW_L);
+        addPowerLine("FW Right", CH_FW_R);
+        addPowerLine("Intake",   CH_INTAKE);
+        addPowerLine("Feeder",   CH_FEEDER);
+        telemetry.addData("Other", "%.1f A | %.0f mAh  (servos, Limelight, hubs)", otherA, otherMah);
+    }
+
+    private void addPowerLine(String label, int ch) {
+        if (powerMotors[ch] == null) {
+            telemetry.addData(label, "not plugged in");
+        } else {
+            telemetry.addData(label, "%.1f A | %.0f mAh", motorAmps[ch], motorMah[ch]);
+        }
+    }
+
+    // Helper: get the DcMotorEx version of a motor (for current readings)
+    private DcMotorEx asEx(DcMotor m) {
+        return (m instanceof DcMotorEx) ? (DcMotorEx) m : null;
+    }
+
+    // -------------------------------------------------
+    // Helper: which blue CELL a tag belongs to
+    // 0 = audience CELL, 1 = far CELL, -1 = not a blue CELL tag
+    // -------------------------------------------------
+    private int blueCellForTag(int id) {
+        if (id >= AUDIENCE_CELL_FIRST_ID && id <= AUDIENCE_CELL_LAST_ID) return 0;
+        if (id >= FAR_CELL_FIRST_ID      && id <= FAR_CELL_LAST_ID)      return 1;
+        return -1;
     }
 
     // -------------------------------------------------
@@ -1008,12 +1412,11 @@ public class TeamBotTeleop_Blue extends OpMode {
         if (!hasBackLeft) { missing.append("backLeft "); anyMissing = true; }
         if (!hasBackRight) { missing.append("backRight "); anyMissing = true; }
         if (!hasIntake) { missing.append("intake "); anyMissing = true; }
-        if (!hasFeederMotor) { missing.append("feederMotor "); anyMissing = true; }
-        if (!hasFlywheel) { missing.append("flywheel "); anyMissing = true; }
+//        if (!hasFeederMotor) { missing.append("feederMotor "); anyMissing = true; }        if (!hasFlywheel) { missing.append("flywheel "); anyMissing = true; }
         if (!hasFlywheel2) { missing.append("flywheel2 "); anyMissing = true; }
         if (!hasArmServo) { missing.append("armServo "); anyMissing = true; }
         if (!hasFeederServoLeft) { missing.append("feederServoLeft "); anyMissing = true; }
-        if (!hasFeederServoRight) { missing.append("feederServoRight "); anyMissing = true; }
+//        if (!hasFeederServoRight) { missing.append("feederServoRight "); anyMissing = true; }
 
         if (anyMissing) {
             telemetry.addLine("== ⚠️ HARDWARE MISSING ==");
@@ -1072,6 +1475,26 @@ public class TeamBotTeleop_Blue extends OpMode {
         return ARM_DEG_NEAR + t * (ARM_DEG_FAR - ARM_DEG_NEAR);
     }
 
+    // -------------------------------------------------
+    // INIT_LOOP — runs after INIT until PLAY. Point the robot at the blue HIVE
+    // and it will try exposures until it finds the tags.
+    // (Robot stays still — only the camera setting changes.)
+    // -------------------------------------------------
+    @Override
+    public void init_loop() {
+        readLimelight();
+        updateExposureScan(true);
+        telemetry.addLine("Point the camera at the blue HIVE to auto-set exposure");
+        addExposureTelemetry();
+        if (webcamTagDetected) {
+            telemetry.addData("Blue HIVE", "FOUND %s CELL | %d/4 tags (%s) | %.0f\"",
+                    CELL_NAMES[upCell], clusterTagCount, clusterTagIds, webcamDistance);
+        } else {
+            telemetry.addData("Blue HIVE", "not found yet (tags in view: %d %s)", llTagCount, llTagIds);
+        }
+        telemetry.update();
+    }
+
     @Override
     public void start() {
         // Start flywheels ramping up immediately when match starts
@@ -1102,15 +1525,9 @@ public class TeamBotTeleop_Blue extends OpMode {
         // Intake
         if (hasIntake) intake.setPower(0);
 
-        // Fully release webcam so it reinitializes cleanly on next OpMode start
-        if (visionPortal != null) {
-            try {
-                visionPortal.stopStreaming();   // stop stream first
-                visionPortal.close();           // then release USB
-            } catch (Exception e) {
-                // ignore — camera may already be in a bad state
-            }
-            visionPortal = null;               // clear reference so GC can clean up
+        // Stop Limelight
+        if(limelight != null) {
+            limelight.stop();
         }
     }
 }
